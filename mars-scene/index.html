@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>Mars scene</title>
+<style>html,body{margin:0;height:100%;background:#000;overflow:hidden}canvas{display:block}</style>
+<script type="importmap">{"imports":{"three":"./lib/three.module.js"}}</script>
+</head>
+<body>
+<script type="module">
+import * as THREE from 'three';
+
+// ---- deterministic noise ----
+function hash(x, y) { const s = Math.sin(x * 127.1 + y * 311.7) * 43758.5453; return s - Math.floor(s); }
+function vnoise(x, y) {
+  const xi = Math.floor(x), yi = Math.floor(y), xf = x - xi, yf = y - yi;
+  const u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf);
+  return (hash(xi, yi) * (1 - u) + hash(xi + 1, yi) * u) * (1 - v) +
+         (hash(xi, yi + 1) * (1 - u) + hash(xi + 1, yi + 1) * u) * v;
+}
+function fbm(x, y, o = 5) { let a = 0.5, s = 0; for (let i = 0; i < o; i++) { s += a * vnoise(x, y); x *= 2.03; y *= 2.03; a *= 0.5; } return s; }
+function ridged(x, y, o = 4) { let a = 0.5, s = 0; for (let i = 0; i < o; i++) { s += a * (1 - Math.abs(vnoise(x, y) * 2 - 1)); x *= 2.1; y *= 2.1; a *= 0.5; } return s; }
+const smax = (a, b, k) => { const h = Math.max(k - Math.abs(a - b), 0) / k; return Math.max(a, b) + h * h * k * 0.25; };
+
+// ---- giant rounded twin-lobe mountains ----
+const MOUNTAINS = [
+  { x:   0, z: -150, w: 70, h: 68, rot:  0.05 },
+  { x: -170, z: -60, w: 55, h: 50, rot:  0.35 },
+  { x:  150, z: -40, w: 60, h: 58, rot: -0.30 },
+  { x:  -60, z: -300, w: 90, h: 94, rot: -0.10 },
+  { x:  230, z: -230, w: 80, h: 79, rot:  0.20 },
+  { x: -280, z: -220, w: 70, h: 65, rot: -0.25 },
+];
+function mountainH(px, pz) {
+  let h = 0;
+  for (const m of MOUNTAINS) {
+    const c = Math.cos(m.rot), s = Math.sin(m.rot);
+    const dx = px - m.x, dz = pz - m.z;
+    const lx = dx * c - dz * s, lz = dx * s + dz * c;
+    const off = m.w * 0.50;
+    const lobe = (cx) => {
+      const rx = (lx - cx) / (m.w * 0.62), rz = lz / (m.w * 0.72);
+      const d = 1 - (rx * rx + rz * rz);
+      return d > 0 ? Math.pow(d, 0.55) : 0;       // fat, rounded dome
+    };
+    let d = smax(lobe(-off), lobe(off), 0.06);
+    const cleft = Math.exp(-(lx * lx) / (m.w * m.w * 0.010)) * (1 - Math.min(1, Math.abs(lz) / (m.w * 0.85)));
+    d *= 1 - 0.5 * cleft;
+    h = Math.max(h, d * m.h);
+  }
+  return h;
+}
+function terrainH(x, z) {
+  const base = fbm(x * 0.004, z * 0.004, 5) * 28 + ridged(x * 0.012, z * 0.012, 4) * 5;
+  const craters = Math.sin(x * 0.02) * Math.cos(z * 0.017) * 1.2;
+  const m = mountainH(x, z);
+  // soft surface grain on mountains too
+  const grain = fbm(x * 0.05, z * 0.05, 3) * 1.8 * (m > 1 ? 1 : 0.4);
+  return base + craters + m + grain;
+}
+
+// ---- scene ----
+const W = innerWidth, H = innerHeight;
+const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(W, H);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const HAZE = new THREE.Color(0xc58a62);
+scene.background = HAZE;
+scene.fog = new THREE.FogExp2(0xc58a62, 0.0034);
+
+const camera = new THREE.PerspectiveCamera(48, W / H, 1, 3000);
+
+// sky gradient dome
+const sky = new THREE.Mesh(
+  new THREE.SphereGeometry(2500, 32, 16),
+  new THREE.ShaderMaterial({
+    side: THREE.BackSide, depthWrite: false, fog: false,
+    vertexShader: 'varying vec3 p;void main(){p=normalize(position);gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);}',
+    fragmentShader: 'varying vec3 p;void main(){float t=clamp(p.y*1.6,0.,1.);vec3 lo=vec3(.80,.55,.38),hi=vec3(.36,.24,.22);vec3 c=mix(lo,hi,pow(t,.6));float sun=pow(max(dot(p,normalize(vec3(.55,.16,-.8))),0.),60.);c+=vec3(1.,.75,.5)*sun*.7;gl_FragColor=vec4(c,1.);}',
+  })
+);
+scene.add(sky);
+
+// terrain
+const SIZE = 1400, SEG = 640;
+const geo = new THREE.PlaneGeometry(SIZE, SIZE, SEG, SEG);
+geo.rotateX(-Math.PI / 2);
+const pos = geo.attributes.position;
+const colors = new Float32Array(pos.count * 3);
+const hs = new Float32Array(pos.count);
+for (let i = 0; i < pos.count; i++) {
+  const x = pos.getX(i), z = pos.getZ(i) - 250;
+  const y = terrainH(x, z);
+  pos.setY(i, y); pos.setZ(i, z); hs[i] = y;
+}
+geo.computeVertexNormals();
+const nrm = geo.attributes.normal;
+const cLow = new THREE.Color(0x6e3320), cMid = new THREE.Color(0xa8552f), cHigh = new THREE.Color(0xd08a55), cDust = new THREE.Color(0xc99a72), cDark = new THREE.Color(0x5a2a1e);
+const tmp = new THREE.Color();
+for (let i = 0; i < pos.count; i++) {
+  const x = pos.getX(i), z = pos.getZ(i), y = hs[i];
+  const n = fbm(x * 0.03, z * 0.03, 4);
+  const slope = 1 - nrm.getY(i);
+  tmp.copy(cLow).lerp(cMid, THREE.MathUtils.smoothstep(n, 0.3, 0.7));
+  tmp.lerp(cHigh, THREE.MathUtils.smoothstep(y, 25, 120) * 0.55);
+  tmp.lerp(cDust, THREE.MathUtils.smoothstep(fbm(x * 0.012 + 9, z * 0.012, 3), 0.5, 0.75) * 0.5);
+  tmp.lerp(cDark, THREE.MathUtils.smoothstep(slope, 0.12, 0.45) * 0.45);
+  colors.set([tmp.r, tmp.g, tmp.b], i * 3);
+}
+geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+const terrain = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.96, metalness: 0 }));
+scene.add(terrain);
+
+// scattered rocks
+const rockGeo = new THREE.IcosahedronGeometry(1, 1);
+const rockMat = new THREE.MeshStandardMaterial({ color: 0x8a4a34, roughness: 1, flatShading: true });
+const rocks = new THREE.InstancedMesh(rockGeo, rockMat, 700);
+const dummy = new THREE.Object3D();
+for (let i = 0; i < 700; i++) {
+  const x = (hash(i, 1) - 0.5) * 900, z = -(hash(i, 2) * 700) + 120;
+  const s = 0.4 + hash(i, 3) * hash(i, 3) * 4;
+  if (mountainH(x, z) > 1.5) { dummy.scale.set(0,0,0); dummy.updateMatrix(); rocks.setMatrixAt(i, dummy.matrix); continue; }
+  dummy.position.set(x, terrainH(x, z) + s * 0.2, z);
+  dummy.scale.set(s * (0.8 + hash(i, 4)), s * 0.6, s * (0.8 + hash(i, 5)));
+  dummy.rotation.set(hash(i, 6) * 3, hash(i, 7) * 6, 0);
+  dummy.updateMatrix(); rocks.setMatrixAt(i, dummy.matrix);
+}
+scene.add(rocks);
+
+// light: low warm sun + dusty fill
+const sun = new THREE.DirectionalLight(0xffc690, 3.2);
+sun.position.set(300, 110, -420); scene.add(sun);
+scene.add(new THREE.HemisphereLight(0xe0a07a, 0x6a3220, 1.5));
+
+// drifting dust motes
+const N = 1500, dp = new Float32Array(N * 3);
+for (let i = 0; i < N; i++) { dp[i*3] = (Math.random()-.5)*400; dp[i*3+1] = Math.random()*50+2; dp[i*3+2] = -Math.random()*300+60; }
+const dg = new THREE.BufferGeometry(); dg.setAttribute('position', new THREE.BufferAttribute(dp, 3));
+const cv = document.createElement('canvas'); cv.width = cv.height = 32; const cx = cv.getContext('2d'); const gr = cx.createRadialGradient(16,16,0,16,16,16); gr.addColorStop(0,'rgba(255,255,255,1)'); gr.addColorStop(1,'rgba(255,255,255,0)'); cx.fillStyle = gr; cx.fillRect(0,0,32,32);
+const dust = new THREE.Points(dg, new THREE.PointsMaterial({ map: new THREE.CanvasTexture(cv), color: 0xf0c9a0, size: 1.6, transparent: true, opacity: 0.35, depthWrite: false }));
+scene.add(dust);
+
+// ---- camera path: slow low glide toward the mountains. ?t=seconds for a fixed frame ----
+const DURATION = 40;
+function place(t) {
+  const u = (t % DURATION) / DURATION;
+  const x = Math.sin(u * Math.PI * 2) * 40;
+  const z = 120 - u * 190;
+  const y = terrainH(x, z) + 9 + Math.sin(u * Math.PI * 4) * 2;
+  camera.position.set(x, y, z);
+  camera.lookAt(Math.sin(u * Math.PI * 2 + 1) * 30, 30 + Math.sin(u * 6) * 3, -170 - u * 40);
+  dust.position.set(0, 0, camera.position.z - 120);
+  dust.rotation.y = t * 0.01;
+}
+const qt = new URLSearchParams(location.search).get('t');
+window.renderAt = (t) => { place(t); renderer.render(scene, camera); };
+if (qt !== null) { window.renderAt(parseFloat(qt)); window.__ready = true; }
+else { const t0 = performance.now(); (function loop() { window.renderAt((performance.now() - t0) / 1000); requestAnimationFrame(loop); })(); }
+addEventListener('resize', () => { renderer.setSize(innerWidth, innerHeight); camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); });
+</script>
+</body>
+</html>
